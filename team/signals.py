@@ -47,8 +47,15 @@ def _rarity_multiplier(ball: Ball, team_settings: TeamSettings) -> float:
     on which convention a self-hoster happens to use. Instead: the rarest enabled collectible on
     THIS instance always gets full XP (multiplier 1.0), the commonest gets the configured floor
     (min_rarity_xp_multiplier), and everything else is linearly interpolated between them.
+
+    The reference range is taken over `rarity > 0` only. Some self-hosters keep a collectible
+    `enabled=True` (still visible in completion) but set its rarity to 0 (or near-0) specifically
+    so its spawn weight is zero and it can never actually be picked by the spawn algorithm. Such a
+    ball can never be caught, so it should never define what "rarest catchable" means here — left
+    in, it would drag the reference floor down and dilute the gradient for collectibles that can
+    genuinely be caught.
     """
-    bounds = Ball.enabled_objects.aggregate(max_r=Max("rarity"), min_r=Min("rarity"))
+    bounds = Ball.enabled_objects.filter(rarity__gt=0).aggregate(max_r=Max("rarity"), min_r=Min("rarity"))
     max_r, min_r = bounds["max_r"], bounds["min_r"]
     if max_r is None or min_r is None or max_r <= min_r:
         # only one (or zero) distinct rarity value in use — nothing to scale relative to
