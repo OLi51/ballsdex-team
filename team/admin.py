@@ -13,7 +13,18 @@ class TeamSettingsAdmin(admin.ModelAdmin):
     inlines = (CurrencyDropInline,)
     fieldsets = (
         (None, {"fields": ("team_size", "max_level", "base_xp", "hp_per_level")}),
-        ("Catching", {"fields": ("enable_catch_currency", "enable_catch_xp", "catch_xp_min", "catch_xp_max")}),
+        (
+            "Catching",
+            {
+                "fields": (
+                    "enable_catch_currency",
+                    "enable_catch_xp",
+                    "catch_xp_min",
+                    "catch_xp_max",
+                    "min_rarity_xp_multiplier",
+                )
+            },
+        ),
         ("Sacrifice & reroll", {"fields": ("sacrifice_ratio", "reroll_cost")}),
     )
 
