@@ -16,11 +16,11 @@ whole body is wrapped in try/except and logged.
 import logging
 import random
 
-from django.db.models import F
+from django.db.models import F, Max, Min
 from django.db.models.signals import post_save
 from django.dispatch import receiver
 
-from bd_models.models import BallInstance, Player
+from bd_models.models import Ball, BallInstance, Player
 
 from .models import CurrencyDrop, InstanceProgress, TeamSettings, TeamSlot
 
@@ -38,6 +38,29 @@ def _pick_currency_amount(team_settings: TeamSettings) -> int | None:
     return random.choices(population=[d.amount for d in drops], weights=[d.weight for d in drops], k=1)[0]
 
 
+def _rarity_multiplier(ball: Ball, team_settings: TeamSettings) -> float:
+    """
+    Scale catch XP by how rare `ball` is RELATIVE TO this instance's own enabled collectibles,
+    rather than its raw rarity number. `Ball.rarity` is just a spawn weight with no fixed scale —
+    different instances use wildly different conventions (whole numbers, 0-1 decimals, mixed
+    ranges), so dividing by the raw value gives inconsistent, sometimes absurd results depending
+    on which convention a self-hoster happens to use. Instead: the rarest enabled collectible on
+    THIS instance always gets full XP (multiplier 1.0), the commonest gets the configured floor
+    (min_rarity_xp_multiplier), and everything else is linearly interpolated between them.
+    """
+    bounds = Ball.enabled_objects.aggregate(max_r=Max("rarity"), min_r=Min("rarity"))
+    max_r, min_r = bounds["max_r"], bounds["min_r"]
+    if max_r is None or min_r is None or max_r <= min_r:
+        # only one (or zero) distinct rarity value in use — nothing to scale relative to
+        return 1.0
+
+    floor = min(max(team_settings.min_rarity_xp_multiplier, 0.0), 1.0)
+    rarity = ball.rarity if ball.rarity is not None else max_r  # unset -> treat as common
+    rarity_fraction = (max_r - rarity) / (max_r - min_r)
+    rarity_fraction = min(max(rarity_fraction, 0.0), 1.0)  # ball.rarity could be outside [min_r, max_r]
+    return floor + (1.0 - floor) * rarity_fraction
+
+
 def _handle_catch(instance: BallInstance) -> None:
     team_settings = _load_team_settings()
 
@@ -53,9 +76,9 @@ def _handle_catch(instance: BallInstance) -> None:
     if not slots:
         return
 
-    rarity = instance.ball.rarity or 1.0
+    multiplier = _rarity_multiplier(instance.ball, team_settings)
     base_amount = random.randint(team_settings.catch_xp_min, team_settings.catch_xp_max)
-    total_xp = max(1, int(base_amount / rarity))
+    total_xp = max(1, int(base_amount * multiplier))
     share = total_xp // len(slots)
     if share <= 0:
         return

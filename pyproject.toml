@@ -1,6 +1,6 @@
 [project]
 name = "ballsdex-team"
-version = "1.0.0"
+version = "1.1.0"
 
 description = "A horse-race style team & leveling system for Ballsdex — hire collectibles into a team, earn currency and XP from catching, train HP by leveling up, and reroll ATK genetics."
 license = "MIT"

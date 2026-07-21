@@ -64,6 +64,13 @@ class TeamSettings(models.Model):
     catch_xp_max = models.PositiveIntegerField(
         default=1500, help_text="Maximum total XP awarded to the team on a catch (before rarity scaling)."
     )
+    min_rarity_xp_multiplier = models.FloatField(
+        default=0.2,
+        help_text="Rarity scaling is relative to THIS instance's own enabled collectibles, not the raw rarity "
+        "number (whose scale varies wildly between instances). The rarest enabled collectible always grants "
+        "full XP; this sets the floor fraction the commonest enabled collectible still grants (e.g. 0.2 = "
+        "always at least 20% of a roll, so common catches still contribute something). 0-1.",
+    )
     sacrifice_ratio = models.FloatField(
         default=0.8, help_text="Fraction (0-1) of a sacrificed collectible's XP given back to the team."
     )
