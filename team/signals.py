@@ -70,8 +70,14 @@ def _rarity_multiplier(ball: Ball, team_settings: TeamSettings) -> float:
 
 def _handle_catch(instance: BallInstance) -> None:
     team_settings = _load_team_settings()
+    if team_settings.pk is None:
+        # No admin has ever saved a TeamSettings row — treat the package as unconfigured and
+        # grant nothing automatically. Both reward types are gated on this uniformly; previously
+        # only currency checked it, so XP was silently dispersed using hardcoded model defaults
+        # on instances nobody had actually opted into this package's economy on.
+        return
 
-    if team_settings.enable_catch_currency and team_settings.pk is not None:
+    if team_settings.enable_catch_currency:
         amount = _pick_currency_amount(team_settings)
         if amount:
             Player.objects.filter(pk=instance.player_id).update(money=F("money") + amount)

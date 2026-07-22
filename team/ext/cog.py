@@ -4,8 +4,9 @@ from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 from django.db import IntegrityError
+from django.db.models import F
 
 from ballsdex.core.utils.buttons import ConfirmChoiceView
 from ballsdex.core.utils.transformers import BallInstanceTransform
@@ -36,6 +37,27 @@ class Team(commands.GroupCog, group_name="team"):
 
     def __init__(self, bot: "BallsDexBot"):
         self.bot = bot
+        self.refresh_locks.start()
+
+    def cog_unload(self):
+        self.refresh_locks.cancel()
+
+    @tasks.loop(minutes=15)
+    async def refresh_locks(self):
+        # Core's trade lock (BallInstance.is_locked()) expires after 30 minutes. team_hire
+        # only locks a collectible once, at hire time, so without this it would become
+        # tradeable again after 30 minutes while still shown as a team member. Refreshing
+        # well inside that window (15 min) keeps every hired collectible permanently locked
+        # for as long as it stays on a team.
+        async for slot in TeamSlot.objects.select_related("ball_instance").all():
+            try:
+                await slot.ball_instance.lock_for_trade()
+            except Exception:
+                log.exception("Failed to refresh trade lock for team slot %s", slot.pk)
+
+    @refresh_locks.before_loop
+    async def before_refresh_locks(self):
+        await self.bot.wait_until_ready()
 
     @app_commands.command(name="hire")
     @app_commands.checks.cooldown(1, 10, key=lambda i: i.user.id)
@@ -183,6 +205,14 @@ class Team(commands.GroupCog, group_name="team"):
             return
         interaction = view.interaction_response
 
+        # Re-read after the confirmation wait: the player could have caught something else
+        # while the prompt was up, crediting this same team member more XP via the catch
+        # signal. Using the pre-wait value here would silently discard that XP instead of
+        # paying it out to the rest of the team below.
+        if progress:
+            await progress.arefresh_from_db()
+            current_xp = progress.xp
+
         gained_xp = int(current_xp * team_settings.sacrifice_ratio)
 
         if progress:
@@ -328,7 +358,16 @@ class Stats(commands.GroupCog, group_name="stats"):
             )
             return
 
-        if not player.can_afford(team_settings.reroll_cost):
+        attack_bonus = random.randint(-bd_settings.max_attack_bonus, bd_settings.max_attack_bonus)
+
+        # Atomic conditional decrement instead of a can_afford() check + remove_money(): the two
+        # steps used to be separable by other awaits, so a concurrent spend on the same player
+        # (another reroll, a trade, anything touching money) could race between the check and
+        # the deduction. This can only ever succeed once per available balance.
+        updated = await Player.objects.filter(pk=player.pk, money__gte=team_settings.reroll_cost).aupdate(
+            money=F("money") - team_settings.reroll_cost
+        )
+        if not updated:
             await interaction.response.send_message(
                 f"You do not have enough {bd_settings.currency_display_plural(self.bot)} to reroll this stat. "
                 f"(Costs {format_currency(team_settings.reroll_cost, shortened=False, bot=self.bot)}.)",
@@ -338,8 +377,6 @@ class Stats(commands.GroupCog, group_name="stats"):
 
         await interaction.response.defer(thinking=True)
 
-        attack_bonus = random.randint(-bd_settings.max_attack_bonus, bd_settings.max_attack_bonus)
-        await player.remove_money(team_settings.reroll_cost)
         collectible.attack_bonus = attack_bonus
         await collectible.asave(update_fields=("attack_bonus",))
 
