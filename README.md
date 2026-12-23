@@ -1,18 +1,20 @@
 # ballsdex-team
 
-A horse-race style team & leveling system for [Ballsdex](https://github.com/Ballsdex-Team/BallsDex-DiscordBot)
+An RPG style team & leveling system for [Ballsdex](https://github.com/Ballsdex-Team/BallsDex-DiscordBot)
 v3. Players hire collectibles into a team, catching disperses currency and XP to that team,
 XP levels up a collectible's HP through training, and a stat reroll lets you gamble on a new ATK
 roll. Built entirely as an external package — no core files are modified.
 
 ## Commands
 
-- `/team hire <collectible> <slot>` — hire a collectible into a team slot. Locks it for trade.
+- `/team hire <collectible> <slot>` — hire a collectible into a team slot. Locks it for trade, so it can't be
+  one that is already in an open trade or donation.
 - `/team fire <slot>` — fire whatever is in that slot. Unlocks it.
 - `/team disband` — fire everything at once.
 - `/team sacrifice <collectible>` — give up a collectible's accumulated XP (a % of it, back to
-  your team) in exchange for reverting all HP gained from training. Does not delete the
-  collectible, and firing happens automatically if it was a team member.
+  the team members who can still level up) in exchange for reverting all HP gained from training.
+  Does not delete the collectible, and firing happens automatically if it was a team member. Refused
+  if nobody could use the XP, or during a trade or donation.
 - `/team view` — see your team's slots, levels, and progress to the next level.
 - `/team info <collectible>` — see the level/XP/training bonus of any of your collectibles, team
   member or not (core's card display can't be extended by a package, so this is the substitute).
@@ -37,7 +39,7 @@ Add this to your instance's `config/extra.toml`:
 
 ```toml
 [[ballsdex.packages]]
-location = "git+https://github.com/OLi51/ballsdex-team.git@1.0.0"
+location = "git+https://github.com/OLi51/ballsdex-team.git@v1.1.3"
 path = "team"
 enabled = true
 ```

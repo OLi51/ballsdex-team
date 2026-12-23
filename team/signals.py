@@ -17,12 +17,13 @@ import logging
 import random
 
 from django.db.models import F, Max, Min
-from django.db.models.signals import post_save
+from django.db.models.signals import post_save, pre_save
 from django.dispatch import receiver
 
 from bd_models.models import Ball, BallInstance, Player
 
-from .models import CurrencyDrop, InstanceProgress, TeamSettings, TeamSlot
+from .models import CurrencyDrop, TeamSettings
+from .training import changed_recently, train_team
 
 log = logging.getLogger("ballsdex.packages.team")
 
@@ -32,7 +33,7 @@ def _load_team_settings() -> TeamSettings:
 
 
 def _pick_currency_amount(team_settings: TeamSettings) -> int | None:
-    drops = list(CurrencyDrop.objects.filter(settings=team_settings))
+    drops = list(CurrencyDrop.objects.filter(settings=team_settings, weight__gt=0))
     if not drops:
         return None
     return random.choices(population=[d.amount for d in drops], weights=[d.weight for d in drops], k=1)[0]
@@ -85,23 +86,25 @@ def _handle_catch(instance: BallInstance) -> None:
     if not team_settings.enable_catch_xp:
         return
 
-    slots = list(TeamSlot.objects.filter(player_id=instance.player_id).select_related("ball_instance"))
-    if not slots:
-        return
-
     multiplier = _rarity_multiplier(instance.ball, team_settings)
-    base_amount = random.randint(team_settings.catch_xp_min, team_settings.catch_xp_max)
-    total_xp = max(1, int(base_amount * multiplier))
-    share = total_xp // len(slots)
-    if share <= 0:
-        return
+    lowest, highest = sorted((team_settings.catch_xp_min, team_settings.catch_xp_max))
+    total_xp = max(1, int(random.randint(lowest, highest) * multiplier))
+    train_team(instance.player_id, total_xp, team_settings)
 
-    for slot in slots:
-        member = slot.ball_instance
-        progress, _ = InstanceProgress.objects.get_or_create(ball_instance=member)
-        progress.add_xp(member, share, team_settings)
-        progress.save(update_fields=("xp", "applied_health_bonus"))
-        member.save(update_fields=("health_bonus",))
+
+@receiver(pre_save, sender=BallInstance)
+def keep_recent_stats(sender, instance: BallInstance, update_fields=None, **kwargs) -> None:
+    """
+    Keep training, a sacrifice or a reroll from being undone by an old copy of the collectible, see
+    `training.RECENT_SECONDS`. Only saves of every field are concerned, and only in the bot: the
+    admin panel is another process, where nothing is ever noted as changed.
+    """
+    if update_fields is not None or instance.pk is None or not changed_recently(instance.pk):
+        return
+    stats = BallInstance.all_objects.filter(pk=instance.pk).values("health_bonus", "attack_bonus").first()
+    if stats:
+        instance.health_bonus = stats["health_bonus"]
+        instance.attack_bonus = stats["attack_bonus"]
 
 
 @receiver(post_save, sender=BallInstance)

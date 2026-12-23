@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from django.core.exceptions import ValidationError
 from django.db import models
 
 from bd_models.models import BallInstance, Player
@@ -87,6 +88,15 @@ class TeamSettings(models.Model):
 
     def __str__(self) -> str:
         return "Team settings"
+
+    def clean(self) -> None:
+        errors = {}
+        if None not in (self.catch_xp_min, self.catch_xp_max) and self.catch_xp_min > self.catch_xp_max:
+            errors["catch_xp_min"] = "The minimum can't be above the maximum."
+        if self.sacrifice_ratio is not None and not 0 <= self.sacrifice_ratio <= 1:
+            errors["sacrifice_ratio"] = "This must be between 0 and 1."
+        if errors:
+            raise ValidationError(errors)
 
     def level_for(self, xp: int) -> int:
         return level_for_xp(xp, self.max_level, self.base_xp)

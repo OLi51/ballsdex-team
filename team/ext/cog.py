@@ -3,18 +3,21 @@ import random
 from typing import TYPE_CHECKING
 
 import discord
+from asgiref.sync import sync_to_async
 from discord import app_commands
 from discord.ext import commands, tasks
 from django.db import IntegrityError
-from django.db.models import F
+from django.db.models import F, Q
+from django.utils import timezone
 
 from ballsdex.core.utils.buttons import ConfirmChoiceView
 from ballsdex.core.utils.transformers import BallInstanceTransform
-from bd_models.models import Player
+from bd_models.models import BallInstance, Player
 from settings.models import settings as bd_settings
 from settings.utils import format_currency
 
 from ..models import InstanceProgress, TeamSettings, TeamSlot
+from ..training import Refusal, check_sacrifice, forget_lost_members, note_change, sacrifice, unlocked
 
 if TYPE_CHECKING:
     from ballsdex.core.bot import BallsDexBot
@@ -49,11 +52,12 @@ class Team(commands.GroupCog, group_name="team"):
         # tradeable again after 30 minutes while still shown as a team member. Refreshing
         # well inside that window (15 min) keeps every hired collectible permanently locked
         # for as long as it stays on a team.
-        async for slot in TeamSlot.objects.select_related("ball_instance").all():
-            try:
-                await slot.ball_instance.lock_for_trade()
-            except Exception:
-                log.exception("Failed to refresh trade lock for team slot %s", slot.pk)
+        try:
+            await sync_to_async(forget_lost_members)()
+            # A single query, so a collectible that is being fired right now can't be locked again.
+            await BallInstance.objects.filter(team_slot__isnull=False).aupdate(locked=timezone.now())
+        except Exception:
+            log.exception("Failed to refresh the trade locks of team members")
 
     @refresh_locks.before_loop
     async def before_refresh_locks(self):
@@ -85,6 +89,7 @@ class Team(commands.GroupCog, group_name="team"):
             return
 
         player, _ = await Player.objects.aget_or_create(discord_id=interaction.user.id)
+        await sync_to_async(forget_lost_members)(Q(player=player) | Q(ball_instance=collectible))
 
         if await TeamSlot.objects.filter(ball_instance=collectible).aexists():
             await interaction.response.send_message(
@@ -98,16 +103,28 @@ class Team(commands.GroupCog, group_name="team"):
             )
             return
 
+        # Check and lock in one step: a collectible in an open trade, donation or drop is about to
+        # belong to someone else, and must not follow them there as a member of this team.
+        now = timezone.now()
+        mine = BallInstance.objects.filter(pk=collectible.pk, player=player)
+        if not await mine.filter(unlocked()).aupdate(locked=now):
+            await interaction.response.send_message(
+                f"This {bd_settings.collectible_name} is currently locked for a trade. Please try again later.",
+                ephemeral=True,
+            )
+            return
+        collectible.locked = now
+
         try:
             await TeamSlot.objects.acreate(player=player, slot=slot, ball_instance=collectible)
         except IntegrityError:
+            await mine.aupdate(locked=None)
             await interaction.response.send_message(
                 f"This {bd_settings.collectible_name} could not be hired (it may already be in a team).",
                 ephemeral=True,
             )
             return
 
-        await collectible.lock_for_trade()
         await interaction.response.send_message(f"Hired **{collectible}** into slot {slot}.", ephemeral=True)
 
     @app_commands.command(name="fire")
@@ -126,7 +143,9 @@ class Team(commands.GroupCog, group_name="team"):
             Which slot you're firing from.
         """
         player, _ = await Player.objects.aget_or_create(discord_id=interaction.user.id)
-        team_slot = await TeamSlot.objects.filter(player=player, slot=slot).select_related("ball_instance").afirst()
+        await sync_to_async(forget_lost_members)(Q(player=player))
+        members = TeamSlot.objects.filter(player=player, slot=slot).select_related("ball_instance__ball")
+        team_slot = await members.afirst()
         if not team_slot:
             await interaction.response.send_message("No collectible in this slot.", ephemeral=True)
             return
@@ -144,14 +163,15 @@ class Team(commands.GroupCog, group_name="team"):
         Fire every collectible from your team.
         """
         player, _ = await Player.objects.aget_or_create(discord_id=interaction.user.id)
+        await sync_to_async(forget_lost_members)(Q(player=player))
         team_slots = [s async for s in TeamSlot.objects.filter(player=player).select_related("ball_instance")]
         if not team_slots:
             await interaction.response.send_message("Your team is already empty.", ephemeral=True)
             return
 
         for team_slot in team_slots:
+            await team_slot.adelete()
             await team_slot.ball_instance.unlock()
-        await TeamSlot.objects.filter(player=player).adelete()
 
         await interaction.response.send_message("Fired every collectible from your team.", ephemeral=True)
 
@@ -173,24 +193,11 @@ class Team(commands.GroupCog, group_name="team"):
         team_settings = await get_team_settings()
         player, _ = await Player.objects.aget_or_create(discord_id=interaction.user.id)
 
-        progress = await InstanceProgress.objects.filter(ball_instance=collectible).afirst()
-        current_xp = progress.xp if progress else 0
-        if current_xp < 10:
-            await interaction.response.send_message(
-                f"This {bd_settings.collectible_name} doesn't have enough experience to sacrifice.",
-                ephemeral=True,
-            )
+        try:
+            is_team_member = await sync_to_async(check_sacrifice)(collectible.pk, player.pk, team_settings)
+        except Refusal as refusal:
+            await interaction.response.send_message(str(refusal), ephemeral=True)
             return
-
-        team_slot = await TeamSlot.objects.filter(ball_instance=collectible).afirst()
-        is_team_member = team_slot is not None
-        if is_team_member:
-            team_count = await TeamSlot.objects.filter(player=player).acount()
-            if team_count == 1:
-                await interaction.response.send_message(
-                    "You cannot sacrifice your only team member.", ephemeral=True
-                )
-                return
 
         view = ConfirmChoiceView(interaction, cancel_message="This request has been cancelled.")
         prompt = (
@@ -205,38 +212,15 @@ class Team(commands.GroupCog, group_name="team"):
             return
         interaction = view.interaction_response
 
-        # Re-read after the confirmation wait: the player could have caught something else
-        # while the prompt was up, crediting this same team member more XP via the catch
-        # signal. Using the pre-wait value here would silently discard that XP instead of
-        # paying it out to the rest of the team below.
-        if progress:
-            await progress.arefresh_from_db()
-            current_xp = progress.xp
+        try:
+            given_xp = await sync_to_async(sacrifice)(collectible.pk, player.pk, team_settings)
+        except Refusal as refusal:
+            await interaction.followup.send(str(refusal), ephemeral=True)
+            return
 
-        gained_xp = int(current_xp * team_settings.sacrifice_ratio)
-
-        if progress:
-            progress.revert(collectible)
-            await collectible.asave(update_fields=("health_bonus",))
-            await progress.adelete()
-
-        if is_team_member and team_slot is not None:
-            await collectible.unlock()
-            await team_slot.adelete()
-
-        remaining_slots = [s async for s in TeamSlot.objects.filter(player=player).select_related("ball_instance")]
-        if remaining_slots and gained_xp > 0:
-            share = gained_xp // len(remaining_slots)
-            if share > 0:
-                for remaining in remaining_slots:
-                    member = remaining.ball_instance
-                    member_progress, _ = await InstanceProgress.objects.aget_or_create(ball_instance=member)
-                    member_progress.add_xp(member, share, team_settings)
-                    await member_progress.asave(update_fields=("xp", "applied_health_bonus"))
-                    await member.asave(update_fields=("health_bonus",))
-
+        collectible.locked = None  # only for the name below, which shows a padlock when locked
         await interaction.followup.send(
-            f"Sacrificed **{collectible}** and dispersed {gained_xp} experience to your team.", ephemeral=False
+            f"Sacrificed **{collectible}** and dispersed {given_xp} experience to your team.", ephemeral=False
         )
 
     @app_commands.command(name="view")
@@ -246,6 +230,7 @@ class Team(commands.GroupCog, group_name="team"):
         View your current team.
         """
         player, _ = await Player.objects.aget_or_create(discord_id=interaction.user.id)
+        await sync_to_async(forget_lost_members)(Q(player=player))
         team_settings = await get_team_settings()
         team_slots = [
             s
@@ -303,7 +288,9 @@ class Team(commands.GroupCog, group_name="team"):
         xp = progress.xp if progress else 0
         applied_bonus = progress.applied_health_bonus if progress else 0
         level = team_settings.level_for(xp)
-        is_member = await TeamSlot.objects.filter(ball_instance=collectible).aexists()
+        is_member = await TeamSlot.objects.filter(
+            ball_instance=collectible, player__discord_id=interaction.user.id
+        ).aexists()
 
         if level >= team_settings.max_level:
             level_display = "MAX"
@@ -379,6 +366,7 @@ class Stats(commands.GroupCog, group_name="stats"):
 
         collectible.attack_bonus = attack_bonus
         await collectible.asave(update_fields=("attack_bonus",))
+        note_change(collectible.pk)
 
         log.debug(f"{interaction.user} rerolled attack stat of {collectible} to {attack_bonus}")
         emoji = self.bot.get_emoji(collectible.ball.emoji_id) or ""
